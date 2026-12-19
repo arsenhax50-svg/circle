@@ -1,0 +1,313 @@
+import hashlib
+import os
+import random
+import threading
+from typing import Any
+
+from android_utils import run_on_ui_thread
+from base_plugin import BasePlugin, HookResult, HookStrategy
+from client_utils import send_request
+from java.lang import Integer, Long
+from org.telegram.messenger import FileLoader, MessagesController, UserConfig
+from org.telegram.tgnet import TLRPC
+from ui.bulletin import BulletinHelper
+
+__id__ = "auto_once_circle"
+__name__ = "Auto OnceCircle Forward"
+__description__ = "Автоматически превращает пересланные кружочки в одноразовые в ЛС"
+__author__ = "custom"
+__version__ = "1.0.0"
+__min_version__ = "11.9.0"
+
+VIEW_ONCE_TTL = 2147483647  # 0x7FFFFFFF — одноразовое сообщение в MTProto
+ONLY_FROM_SAVED = True      # False — сработает при пересылке кружочков из любых чатов
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # лимит для upload.saveFilePart (10 МБ)
+PART_SIZE = 256 * 1024      # 256 КБ (кратно 1024 и делит 524288)
+
+FORWARD_OPTIONAL_FIELDS = (
+    "flags",
+    "silent",
+    "background",
+    "with_my_score",
+    "drop_author",
+    "drop_media_captions",
+    "noforwards",
+    "schedule_date",
+    "reply_to",
+    "send_as",
+)
+
+
+class AutoOnceCirclePlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+        self._bypass_rids = set()
+
+    def on_plugin_load(self):
+        self.add_hook("TL_messages_forwardMessages")
+
+    def pre_request_hook(self, request_name: str, account: int, request: Any) -> HookResult:
+        if request_name != "TL_messages_forwardMessages":
+            return HookResult()
+
+        rids = [int(request.random_id.get(i)) for i in range(request.random_id.size())]
+        with self._lock:
+            if rids and all(r in self._bypass_rids for r in rids):
+                for r in rids:
+                    self._bypass_rids.discard(r)
+                return HookResult()
+
+        my_id = int(UserConfig.getInstance(account).getClientUserId())
+        to_peer = request.to_peer
+
+        # Одноразовые кружочки работают только в ЛС (и не трогаем пересылку самому себе)
+        if not isinstance(to_peer, TLRPC.TL_inputPeerUser):
+            return HookResult()
+        if int(to_peer.user_id) == my_id:
+            return HookResult()
+
+        from_peer = request.from_peer
+        is_from_saved = isinstance(from_peer, TLRPC.TL_inputPeerSelf) or (
+            isinstance(from_peer, TLRPC.TL_inputPeerUser) and int(from_peer.user_id) == my_id
+        )
+        if ONLY_FROM_SAVED and not is_from_saved:
+            return HookResult()
+
+        msg_ids = [int(request.id.get(i)) for i in range(request.id.size())]
+        if not msg_ids:
+            return HookResult()
+
+        rid_by_id = {
+            mid: (rids[i] if i < len(rids) else random.getrandbits(63))
+            for i, mid in enumerate(msg_ids)
+        }
+
+        # Сохраняем копию полей исходного запроса на случай обычных сообщений
+        fwd_snapshot = {
+            "from_peer": from_peer,
+            "to_peer": to_peer,
+        }
+        for field in FORWARD_OPTIONAL_FIELDS:
+            if hasattr(request, field):
+                fwd_snapshot[field] = getattr(request, field)
+
+        # Получаем метаданные пересылаемых сообщений с сервера
+        if isinstance(from_peer, TLRPC.TL_inputPeerChannel):
+            get_req = TLRPC.TL_channels_getMessages()
+            input_ch = TLRPC.TL_inputChannel()
+            input_ch.channel_id = from_peer.channel_id
+            input_ch.access_hash = from_peer.access_hash
+            get_req.channel = input_ch
+        else:
+            get_req = TLRPC.TL_messages_getMessages()
+
+        for mid in msg_ids:
+            in_msg = TLRPC.TL_inputMessageID()
+            in_msg.id = mid
+            get_req.id.add(in_msg)
+
+        send_request(
+            get_req,
+            lambda resp, err: self._on_messages_fetched(
+                account, fwd_snapshot, msg_ids, rid_by_id, resp, err
+            ),
+        )
+        return HookResult(strategy=HookStrategy.CANCEL)
+
+    def _on_messages_fetched(self, account, fwd_snapshot, msg_ids, rid_by_id, response, error):
+        if error is not None or response is None or not hasattr(response, "messages"):
+            # Если не удалось проверить сообщения — безопасно пропускаем обычную пересылку
+            fallback_rids = [rid_by_id[mid] for mid in msg_ids]
+            self._send_bypass_forward(fwd_snapshot, msg_ids, fallback_rids)
+            return
+
+        msgs_by_id = {}
+        for i in range(response.messages.size()):
+            m = response.messages.get(i)
+            if isinstance(m, TLRPC.TL_message):
+                msgs_by_id[int(m.id)] = m
+
+        other_ids = []
+        other_rids = []
+
+        for mid in msg_ids:
+            rid = rid_by_id[mid]
+            msg = msgs_by_id.get(mid)
+            round_attr = self._get_round_video_attr(msg) if msg is not None else None
+
+            if round_attr is None:
+                other_ids.append(mid)
+                other_rids.append(rid)
+            else:
+                doc = msg.media.document
+                self._send_circle_once(account, fwd_snapshot["to_peer"], doc, round_attr, rid)
+
+        if other_ids:
+            self._send_bypass_forward(fwd_snapshot, other_ids, other_rids)
+
+    def _get_round_video_attr(self, msg):
+        media = getattr(msg, "media", None)
+        if not isinstance(media, TLRPC.TL_messageMediaDocument):
+            return None
+        doc = getattr(media, "document", None)
+        if not isinstance(doc, TLRPC.TL_document):
+            return None
+        attrs = doc.attributes
+        for i in range(attrs.size()):
+            attr = attrs.get(i)
+            if isinstance(attr, TLRPC.TL_documentAttributeVideo) and attr.round_message:
+                return attr
+        return None
+
+    def _send_bypass_forward(self, fwd_snapshot, msg_ids, random_ids):
+        fwd = TLRPC.TL_messages_forwardMessages()
+        fwd.from_peer = fwd_snapshot["from_peer"]
+        fwd.to_peer = fwd_snapshot["to_peer"]
+        for field in FORWARD_OPTIONAL_FIELDS:
+            if field in fwd_snapshot:
+                setattr(fwd, field, fwd_snapshot[field])
+
+        for mid in msg_ids:
+            fwd.id.add(Integer.valueOf(int(mid)))
+        for rid in random_ids:
+            fwd.random_id.add(Long.valueOf(int(rid)))
+
+        with self._lock:
+            for rid in random_ids:
+                self._bypass_rids.add(rid)
+
+        send_request(fwd, lambda resp, err: None)
+
+    def _send_circle_once(self, account, to_peer, doc, round_attr, random_id):
+        local_path = None
+        try:
+            file_obj = FileLoader.getInstance(account).getPathToAttach(doc, True)
+            if file_obj is not None and file_obj.exists():
+                candidate = str(file_obj.getAbsolutePath())
+                size = os.path.getsize(candidate)
+                if 0 < size <= MAX_UPLOAD_BYTES:
+                    local_path = candidate
+        except Exception:
+            local_path = None
+
+        if local_path:
+            # Читаем файл в фоновом потоке и перезаливаем как новое одноразовое медиа
+            threading.Thread(
+                target=self._upload_and_send,
+                args=(account, to_peer, local_path, doc, round_attr, random_id),
+                daemon=True,
+            ).start()
+        else:
+            # Фоллбэк: если кружочек ещё не в кэше или больше 10 МБ
+            self._send_existing_doc(account, to_peer, doc, random_id)
+
+    def _upload_and_send(self, account, to_peer, path, doc, round_attr, random_id):
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except Exception:
+            self._send_existing_doc(account, to_peer, doc, random_id)
+            return
+
+        if not data:
+            self._send_existing_doc(account, to_peer, doc, random_id)
+            return
+
+        file_id = random.getrandbits(63)
+        total_parts = (len(data) + PART_SIZE - 1) // PART_SIZE
+        md5_hex = hashlib.md5(data).hexdigest()
+
+        def upload_part(part_idx: int):
+            start = part_idx * PART_SIZE
+            chunk = data[start : start + PART_SIZE]
+
+            part_req = TLRPC.TL_upload_saveFilePart()
+            part_req.file_id = file_id
+            part_req.file_part = part_idx
+            part_req.bytes = chunk
+
+            def on_part_done(resp, err):
+                if err is not None:
+                    self._send_existing_doc(account, to_peer, doc, random_id)
+                    return
+                if part_idx + 1 < total_parts:
+                    upload_part(part_idx + 1)
+                else:
+                    self._finalize_uploaded_circle(
+                        account, to_peer, file_id, total_parts, md5_hex, round_attr, random_id
+                    )
+
+            send_request(part_req, on_part_done)
+
+        upload_part(0)
+
+    def _finalize_uploaded_circle(
+        self, account, to_peer, file_id, total_parts, md5_hex, round_attr, random_id
+    ):
+        input_file = TLRPC.TL_inputFile()
+        input_file.id = file_id
+        input_file.parts = total_parts
+        input_file.name = "circle.mp4"
+        input_file.md5_checksum = md5_hex
+
+        new_attr = TLRPC.TL_documentAttributeVideo()
+        new_attr.duration = round_attr.duration
+        new_attr.w = round_attr.w
+        new_attr.h = round_attr.h
+        new_attr.round_message = True
+        new_attr.flags |= 1
+
+        media = TLRPC.TL_inputMediaUploadedDocument()
+        media.file = input_file
+        media.mime_type = "video/mp4"
+        media.attributes.add(new_attr)
+        media.ttl_seconds = VIEW_ONCE_TTL
+        media.flags |= 2  # в inputMediaUploadedDocument за ttl_seconds отвечает бит 1
+
+        req = TLRPC.TL_messages_sendMedia()
+        req.peer = to_peer
+        req.media = media
+        req.message = ""
+        req.random_id = random_id
+
+        send_request(req, lambda resp, err: self._on_send_done(account, resp, err))
+
+    def _send_existing_doc(self, account, to_peer, doc, random_id):
+        input_doc = TLRPC.TL_inputDocument()
+        input_doc.id = doc.id
+        input_doc.access_hash = doc.access_hash
+        input_doc.file_reference = doc.file_reference
+
+        media = TLRPC.TL_inputMediaDocument()
+        media.id = input_doc
+        media.ttl_seconds = VIEW_ONCE_TTL
+        media.flags |= 1  # в inputMediaDocument за ttl_seconds отвечает бит 0
+
+        req = TLRPC.TL_messages_sendMedia()
+        req.peer = to_peer
+        req.media = media
+        req.message = ""
+        req.random_id = random_id
+
+        send_request(req, lambda resp, err: self._on_send_done(account, resp, err))
+
+    def _on_send_done(self, account, response, error):
+        if error is not None:
+            err_text = getattr(error, "text", str(error))
+            run_on_ui_thread(
+                lambda: BulletinHelper.show_error(
+                    f"Ошибка отправки 1x кружка: {err_text}"
+                )
+            )
+            return
+
+        if response is not None:
+            try:
+                MessagesController.getInstance(account).processUpdates(response, False)
+            except Exception:
+                pass
+
+        run_on_ui_thread(
+            lambda: BulletinHelper.show_success("Кружочек отправлен как одноразовый")
+        )
